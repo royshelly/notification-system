@@ -1,0 +1,146 @@
+```yaml
+spring:
+  application:
+    name: webhook-notification-processor
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:webhooks}
+    username: ${DB_USERNAME:webhook_user}
+    password: ${DB_PASSWORD:}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      pool-name: webhook-hikari-pool
+      maximum-pool-size: ${DB_POOL_MAX:30}
+      minimum-idle: ${DB_POOL_MIN:10}
+      connection-timeout: 20000
+      idle-timeout: 300000
+      max-lifetime: 1200000
+      validation-timeout: 5000
+      leak-detection-threshold: 30000
+      connection-test-query: SELECT 1
+      data-source-properties:
+        reWriteBatchedInserts: true
+        prepareThreshold: 3
+        cachePrepStmts: true
+        prepStmtCacheSize: 500
+        prepStmtCacheSqlLimit: 2048
+        tcpKeepAlive: true
+        ssl: true
+        sslmode: require
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          batch_size: 50
+          batch_versioned_data: true
+          time_zone: UTC
+        order_inserts: true
+        order_updates: true
+        connection:
+          provider_disables_autocommit: true
+        query:
+          in_clause_parameter_padding: true
+          fail_on_pagination_over_collection_fetch: true
+        generate_statistics: false
+    show-sql: false
+
+  data:
+    redis:
+      cluster:
+        nodes: ${REDIS_NODES:localhost:6379}
+        max-redirects: 3
+      ssl:
+        enabled: true
+      timeout: 2000ms
+      connect-timeout: 2000ms
+      lettuce:
+        pool:
+          enabled: true
+          max-active: 50
+          max-idle: 20
+          min-idle: 10
+          max-wait: 2000ms
+        cluster:
+          refresh:
+            adaptive: true
+            period: 30s
+
+  cache:
+    type: redis
+    redis:
+      time-to-live: 86400000
+      cache-null-values: false
+      use-key-prefix: true
+      key-prefix: "webhook:"
+
+  task:
+    execution:
+      pool:
+        core-size: 20
+        max-size: 100
+        queue-capacity: 500
+        keep-alive: 60s
+      thread-name-prefix: webhook-async-
+
+cloud:
+  aws:
+    region:
+      static: ${AWS_REGION:us-east-1}
+    credentials:
+      instance-profile: true
+    sqs:
+      endpoint: ${SQS_ENDPOINT:}
+      listener:
+        max-concurrent-messages: 50
+        max-messages-per-poll: 10
+        poll-timeout: 20s
+        visibility-timeout: 30s
+        acknowledgement-mode: ON_SUCCESS
+
+app:
+  queues:
+    ingestion:
+      name: ${INGESTION_QUEUE:webhook-ingestion-queue}
+      type: STANDARD
+      visibility-timeout: 30
+      max-receive-count: 4
+      dlq: ${DLQ_NAME:webhook-dlq}
+      fifo-enabled: false
+      message-group-key: payment_id
+    retry:
+      name: ${RETRY_QUEUE:webhook-retry-queue}
+      delays-seconds: [1, 2, 4, 8]
+      max-retries: 3
+    dlq:
+      name: ${DLQ_NAME:webhook-dlq}
+
+  idempotency:
+    enabled: true
+    key-template: "idem:{notification_id}:{event_type}"
+    ttl: 86400s
+    read-cache-first: true
+    write-through: true
+
+  signature:
+    validation-enabled: true
+    algorithm: HMAC-SHA256
+    replay-window-seconds: 300
+    secret-cache-ttl: 300s
+    secrets-manager-key: ${SIGNING_SECRET_ARN:stripe/webhook/signing-secret}
+
+  processing:
+    sync-budget-ms: 50
+    business-logic-budget-ms: 30
+    db-write-target-ms: 20
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      twilio:
+        register-health-indicator: true
+        sli
