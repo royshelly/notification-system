@@ -1,138 +1,114 @@
-```kotlin
 package com.acme.webhooknotificationprocessor.exception
 
+import com.acme.webhooknotificationprocessor.dto.ErrorResponse
 import org.slf4j.LoggerFactory
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.http.converter.HttpMessageNotReadableException
-import org.springframework.validation.FieldError
 import org.springframework.web.bind.MethodArgumentNotValidException
+import org.springframework.web.bind.MissingRequestHeaderException
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.RestControllerAdvice
-import org.springframework.web.context.request.WebRequest
-import java.time.Instant
+import org.springframework.web.server.ResponseStatusException
 
-/**
- * Consistent error envelope returned for all handled exceptions.
- */
-data class ErrorResponse(
-    val timestamp: String = Instant.now().toString(),
-    val status: Int,
-    val error: String,
-    val rule: String? = null,
-    val message: String,
-    val retry: Boolean,
-    val dlq: Boolean,
-    val path: String? = null,
-    val details: Map<String, Any?>? = null
-)
+class ValidationException(message: String) : RuntimeException(message)
 
-// ---------------------------------------------------------------------------
-// Domain exceptions mapped to the business rules
-// ---------------------------------------------------------------------------
+class InvalidApiKeyException(message: String = "Invalid or missing API key") : RuntimeException(message)
 
-/** rule: notification_without_payment_id -> 400, no retry, no dlq */
-class MissingPaymentIdException(
-    message: String = "Notification is missing a required payment_id"
+class RetryExhaustedException(
+    val paymentId: String?,
+    message: String = "Retry count exhausted; account deactivated"
 ) : RuntimeException(message)
 
-/** rule: duplicate_notification -> 200, no retry, no dlq (idempotent cached response) */
 class DuplicateNotificationException(
-    val cachedResponse: Any? = null,
-    message: String = "Duplicate notification; returning cached idempotent response"
+    val paymentId: String?,
+    message: String = "Duplicate payment notification; idempotent replay"
 ) : RuntimeException(message)
 
-/** rule: retry_count < 3 -> 202, retry, no dlq */
-class RetryableProcessingException(
-    val retryCount: Int,
-    val nextBackoffMillis: Long,
-    message: String = "Transient failure; message enqueued for retry"
-) : RuntimeException(message)
-
-/** rule: retry_count >= 3 -> 409, no retry, dlq (terminal flow) */
-class TerminalProcessingException(
-    val retryCount: Int,
-    message: String = "Retry limit exhausted; executing terminal flow and routing to DLQ"
-) : RuntimeException(message)
-
-/** Ingestion-side infra failure -> 5xx so Stripe retries (outer safety net). */
-class IngestionInfrastructureException(
-    message: String = "Ingestion-side infrastructure failure",
-    cause: Throwable? = null
-) : RuntimeException(message, cause)
-
-// ---------------------------------------------------------------------------
-// Global handler
-// ---------------------------------------------------------------------------
+class NotificationNotFoundException(message: String = "Notification not found") : RuntimeException(message)
 
 @RestControllerAdvice
 class GlobalExceptionHandler {
 
     private val log = LoggerFactory.getLogger(GlobalExceptionHandler::class.java)
 
-    // --- 400: notification_without_payment_id -----------------------------
-    @ExceptionHandler(MissingPaymentIdException::class)
-    fun handleMissingPaymentId(
-        ex: MissingPaymentIdException,
-        request: WebRequest
-    ): ResponseEntity<ErrorResponse> {
-        log.warn("Rejecting notification synchronously (missing payment_id): {}", ex.message)
+    private fun build(status: HttpStatus, message: String?): ResponseEntity<ErrorResponse> {
         val body = ErrorResponse(
-            status = HttpStatus.BAD_REQUEST.value(),
-            error = HttpStatus.BAD_REQUEST.reasonPhrase,
-            rule = "notification_without_payment_id",
-            message = ex.message ?: "Missing payment_id",
-            retry = false,
-            dlq = false,
-            path = request.path()
+            status = status.value(),
+            error = status.reasonPhrase,
+            message = message ?: status.reasonPhrase
         )
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body)
+        return ResponseEntity.status(status).body(body)
     }
 
-    // --- 400: bean validation failures ------------------------------------
+    @ExceptionHandler(ResponseStatusException::class)
+    fun handleResponseStatus(ex: ResponseStatusException): ResponseEntity<ErrorResponse> {
+        val status = HttpStatus.valueOf(ex.statusCode.value())
+        log.warn("ResponseStatusException: {} {}", status, ex.reason)
+        return build(status, ex.reason)
+    }
+
+    @ExceptionHandler(ValidationException::class)
+    fun handleValidation(ex: ValidationException): ResponseEntity<ErrorResponse> {
+        log.warn("Validation failed: {}", ex.message)
+        return build(HttpStatus.BAD_REQUEST, ex.message)
+    }
+
     @ExceptionHandler(MethodArgumentNotValidException::class)
-    fun handleValidation(
-        ex: MethodArgumentNotValidException,
-        request: WebRequest
-    ): ResponseEntity<ErrorResponse> {
-        val fieldErrors = ex.bindingResult.allErrors.associate {
-            val field = (it as? FieldError)?.field ?: it.objectName
-            field to (it.defaultMessage ?: "invalid")
-        }
-        log.warn("Validation failure, rejecting synchronously: {}", fieldErrors)
-        val body = ErrorResponse(
-            status = HttpStatus.BAD_REQUEST.value(),
-            error = HttpStatus.BAD_REQUEST.reasonPhrase,
-            rule = "validation_error",
-            message = "Request validation failed",
-            retry = false,
-            dlq = false,
-            path = request.path(),
-            details = fieldErrors
-        )
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body)
+    fun handleMethodArgumentNotValid(ex: MethodArgumentNotValidException): ResponseEntity<ErrorResponse> {
+        val message = ex.bindingResult.fieldErrors
+            .joinToString("; ") { "${it.field}: ${it.defaultMessage}" }
+            .ifBlank { "Request validation failed" }
+        log.warn("Request body validation failed: {}", message)
+        return build(HttpStatus.BAD_REQUEST, message)
     }
 
-    // --- 400: malformed body ----------------------------------------------
     @ExceptionHandler(HttpMessageNotReadableException::class)
-    fun handleUnreadable(
-        ex: HttpMessageNotReadableException,
-        request: WebRequest
-    ): ResponseEntity<ErrorResponse> {
-        log.warn("Malformed request body, rejecting synchronously: {}", ex.message)
-        val body = ErrorResponse(
-            status = HttpStatus.BAD_REQUEST.value(),
-            error = HttpStatus.BAD_REQUEST.reasonPhrase,
-            rule = "malformed_request",
-            message = "Malformed or unreadable request body",
-            retry = false,
-            dlq = false,
-            path = request.path()
-        )
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body)
+    fun handleUnreadable(ex: HttpMessageNotReadableException): ResponseEntity<ErrorResponse> {
+        log.warn("Malformed request body: {}", ex.message)
+        return build(HttpStatus.BAD_REQUEST, "Malformed or unreadable request body")
     }
 
-    // --- 200: duplicate_notification (idempotent cached response) ---------
+    @ExceptionHandler(MissingRequestHeaderException::class)
+    fun handleMissingHeader(ex: MissingRequestHeaderException): ResponseEntity<ErrorResponse> {
+        log.warn("Missing required header: {}", ex.headerName)
+        return build(HttpStatus.BAD_REQUEST, "Missing required header: ${ex.headerName}")
+    }
+
+    @ExceptionHandler(InvalidApiKeyException::class)
+    fun handleInvalidApiKey(ex: InvalidApiKeyException): ResponseEntity<ErrorResponse> {
+        log.warn("Authentication rejected: {}", ex.message)
+        return build(HttpStatus.UNAUTHORIZED, ex.message)
+    }
+
+    @ExceptionHandler(RetryExhaustedException::class)
+    fun handleRetryExhausted(ex: RetryExhaustedException): ResponseEntity<ErrorResponse> {
+        log.error("Retry exhausted for paymentId={}: {}", ex.paymentId, ex.message)
+        return build(HttpStatus.CONFLICT, ex.message)
+    }
+
     @ExceptionHandler(DuplicateNotificationException::class)
-    fun handleDuplicate(
-        ex: DuplicateNotificationException
+    fun handleDuplicate(ex: DuplicateNotificationException): ResponseEntity<ErrorResponse> {
+        log.info("Duplicate notification (idempotent replay) for paymentId={}", ex.paymentId)
+        return build(HttpStatus.CONFLICT, ex.message)
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException::class)
+    fun handleDataIntegrity(ex: DataIntegrityViolationException): ResponseEntity<ErrorResponse> {
+        log.info("Data integrity violation treated as idempotent replay: {}", ex.mostSpecificCause.message)
+        return build(HttpStatus.CONFLICT, "Duplicate payment notification; idempotent replay")
+    }
+
+    @ExceptionHandler(NotificationNotFoundException::class)
+    fun handleNotFound(ex: NotificationNotFoundException): ResponseEntity<ErrorResponse> {
+        log.warn("Notification not found: {}", ex.message)
+        return build(HttpStatus.NOT_FOUND, ex.message)
+    }
+
+    @ExceptionHandler(Exception::class)
+    fun handleGeneric(ex: Exception): ResponseEntity<ErrorResponse> {
+        log.error("Unhandled exception", ex)
+        return build(HttpStatus.INTERNAL_SERVER_ERROR, "An unexpected error occurred")
+    }
+}
