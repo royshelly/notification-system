@@ -1,37 +1,33 @@
-```yaml
 spring:
   application:
     name: webhook-notification-processor
 
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:webhooks}
-    username: ${DB_USERNAME:webhook_user}
-    password: ${DB_PASSWORD:}
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:6432}/${DB_NAME:webhooks}
+    username: ${DB_USER:webhook_app}
+    password: ${DB_PASSWORD:changeme}
     driver-class-name: org.postgresql.Driver
     hikari:
       pool-name: webhook-hikari-pool
-      maximum-pool-size: ${DB_POOL_MAX:30}
+      maximum-pool-size: ${DB_POOL_MAX:50}
       minimum-idle: ${DB_POOL_MIN:10}
       connection-timeout: 20000
       idle-timeout: 300000
-      max-lifetime: 1200000
-      validation-timeout: 5000
-      leak-detection-threshold: 30000
-      connection-test-query: SELECT 1
+      max-lifetime: 900000
+      keepalive-time: 120000
+      # PgBouncer (transaction pooling) friendly settings
+      auto-commit: true
       data-source-properties:
+        prepareThreshold: 0
         reWriteBatchedInserts: true
-        prepareThreshold: 3
-        cachePrepStmts: true
-        prepStmtCacheSize: 500
-        prepStmtCacheSqlLimit: 2048
-        tcpKeepAlive: true
+        ApplicationName: webhook-notification-processor
         ssl: true
         sslmode: require
 
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: validate
-    open-in-view: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
@@ -42,51 +38,46 @@ spring:
         order_inserts: true
         order_updates: true
         connection:
-          provider_disables_autocommit: true
+          provider_disables_autocommit: false
         query:
           in_clause_parameter_padding: true
-          fail_on_pagination_over_collection_fetch: true
         generate_statistics: false
     show-sql: false
-
-  data:
-    redis:
-      cluster:
-        nodes: ${REDIS_NODES:localhost:6379}
-        max-redirects: 3
-      ssl:
-        enabled: true
-      timeout: 2000ms
-      connect-timeout: 2000ms
-      lettuce:
-        pool:
-          enabled: true
-          max-active: 50
-          max-idle: 20
-          min-idle: 10
-          max-wait: 2000ms
-        cluster:
-          refresh:
-            adaptive: true
-            period: 30s
-
-  cache:
-    type: redis
-    redis:
-      time-to-live: 86400000
-      cache-null-values: false
-      use-key-prefix: true
-      key-prefix: "webhook:"
 
   task:
     execution:
       pool:
-        core-size: 20
-        max-size: 100
-        queue-capacity: 500
-        keep-alive: 60s
-      thread-name-prefix: webhook-async-
+        core-size: ${WORKER_CORE_POOL:20}
+        max-size: ${WORKER_MAX_POOL:100}
+        queue-capacity: ${WORKER_QUEUE_CAPACITY:500}
+      thread-name-prefix: webhook-worker-
 
+  cache:
+    type: caffeine
+    cache-names:
+      - apiKeyHashes
+      - accountLookup
+      - idempotencyNegative
+    caffeine:
+      spec: maximumSize=50000,expireAfterWrite=300s,recordStats
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  tomcat:
+    threads:
+      max: ${TOMCAT_MAX_THREADS:400}
+      min-spare: ${TOMCAT_MIN_THREADS:50}
+    accept-count: 200
+    max-connections: 20000
+    connection-timeout: 5000
+  compression:
+    enabled: true
+
+lifecycle:
+  timeout-per-shutdown-phase: 30s
+
+# AWS SQS configuration
 cloud:
   aws:
     region:
@@ -94,53 +85,48 @@ cloud:
     credentials:
       instance-profile: true
     sqs:
-      endpoint: ${SQS_ENDPOINT:}
-      listener:
-        max-concurrent-messages: 50
-        max-messages-per-poll: 10
-        poll-timeout: 20s
-        visibility-timeout: 30s
-        acknowledgement-mode: ON_SUCCESS
+      enabled: true
 
 app:
-  queues:
-    ingestion:
-      name: ${INGESTION_QUEUE:webhook-ingestion-queue}
-      type: STANDARD
-      visibility-timeout: 30
-      max-receive-count: 4
-      dlq: ${DLQ_NAME:webhook-dlq}
-      fifo-enabled: false
-      message-group-key: payment_id
-    retry:
-      name: ${RETRY_QUEUE:webhook-retry-queue}
-      delays-seconds: [1, 2, 4, 8]
-      max-retries: 3
-    dlq:
-      name: ${DLQ_NAME:webhook-dlq}
+  security:
+    api-key: ${WEBHOOK_API_KEY:}
+    api-key-header: X-Api-Key
+    constant-time-compare: true
+    tls-min-version: TLSv1.3
+
+  webhook:
+    processing-budget-ms: 50
+    business-logic-budget-ms: 30
+    fast-path-enabled: true
+    return-status-on-accept: 202
 
   idempotency:
-    enabled: true
-    key-template: "idem:{notification_id}:{event_type}"
-    ttl: 86400s
-    read-cache-first: true
-    write-through: true
+    conflict-strategy: ON_CONFLICT_DO_NOTHING
+    negative-cache-enabled: true
+    negative-cache-ttl-seconds: 30
 
-  signature:
-    validation-enabled: true
-    algorithm: HMAC-SHA256
-    replay-window-seconds: 300
-    secret-cache-ttl: 300s
-    secrets-manager-key: ${SIGNING_SECRET_ARN:stripe/webhook/signing-secret}
+  sqs:
+    main-queue:
+      name: ${SQS_MAIN_QUEUE:webhook-notifications}
+      type: ${SQS_QUEUE_TYPE:STANDARD}
+      fifo-message-group-key: payment_id
+      max-number-of-messages: 10
+      wait-time-seconds: 20
+      visibility-timeout-seconds: 30
+    retry-queue:
+      name: ${SQS_RETRY_QUEUE:webhook-notifications-retry}
+      visibility-timeout-seconds: 30
+      backoff-delay-seconds: [1, 2, 4, 8]
+      max-retries: 3
+    dlq:
+      name: ${SQS_DLQ:webhook-notifications-dlq}
+      max-receive-count: 4
+    batch:
+      send-enabled: true
+      send-max-batch-size: 10
+      receive-enabled: true
+    encryption:
+      kms-key-id: ${SQS_KMS_KEY_ID:alias/webhook-sqs}
 
-  processing:
-    sync-budget-ms: 50
-    business-logic-budget-ms: 30
-    db-write-target-ms: 20
-
-resilience4j:
-  circuitbreaker:
-    instances:
-      twilio:
-        register-health-indicator: true
-        sli
+  autoscaling:
+    throughput-target-qps: 50000
